@@ -165,6 +165,7 @@
   <div class="spacer"></div>
   <span class="stat-pill">接单状态 <b id="accepting-pill">—</b></span>
   <span class="stat-pill">在途写齐 <b id="inflight-pill">0</b></span>
+  <span class="stat-pill">未结案备份 <b id="open-rounds-pill">0/2</b></span>
   <span class="stat-pill" id="active-round-pill">空闲</span>
 </header>
 
@@ -190,13 +191,14 @@
 
       <section class="card">
         <h2>③ 本地快照端（按卷独立）</h2>
-        <p class="hint">快照端真实复制各自挂载卷到 <span class="mono">/snapshots/&lt;轮次&gt;/&lt;卷&gt;</span>。可调延迟、注入失败；延迟超过 3 秒窗口即判超时，迟到回报只归档。</p>
+        <p class="hint">快照端真实复制各自挂载卷到 <span class="mono">/snapshots/&lt;轮次&gt;/&lt;卷&gt;</span>。抓取延迟超过 3 秒窗口即判超时；<b>摘要延迟/失败</b>只影响后台成包，不再占用停写窗口、不影响接单。</p>
         <div class="agent-grid" id="agents"><div class="empty">快照端状态加载中…</div></div>
         <div class="scenarios">
           <div class="label">快捷试跑（会自动设置延迟/失败并驱动 API）：</div>
           <div class="row">
             <button class="btn-ghost btn-small" id="scenario-a" data-testid="scenario-a">试跑 A：在途发布 → 写齐两卷 → 成功整组下载</button>
             <button class="btn-ghost btn-small" id="scenario-b" data-testid="scenario-b">试跑 B：抓取超时 → 迟到回报不影响下一轮</button>
+            <button class="btn-ghost btn-small" id="scenario-c" data-testid="scenario-c">试跑 C：慢摘要期间发布 + 再发备份（未结案上限）</button>
           </div>
         </div>
       </section>
@@ -212,9 +214,9 @@
     <div>
       <section class="card">
         <h2>② 发起双卷备份</h2>
-        <p class="hint">一次只跑一轮：先暂停接单 → 等已接单制品写齐两卷 → 双卷并行抓取，两卷都在最多 3 秒停写窗口内回报成功才提供整组 zip；任一失败或超时立即恢复接单且本轮不供下载。</p>
+        <p class="hint">抓取窗口外不再等摘要：暂停接单 → 等在途写齐 → 双卷并行抓取（最多 3 秒停写窗口），两卷副本落盘回报<b>即恢复接单</b>；SHA-256 摘要清单与整组 ZIP 在后台只读本轮副本完成，两卷摘要齐全并打好包才开放下载。摘要/打包失败只结案本轮。未结案备份最多 <b>2</b> 轮，满额拒绝新备份但不影响接单。</p>
         <div class="row">
-          <button class="btn-danger" id="btn-backup" data-testid="btn-backup">发起双卷备份（仅一轮）</button>
+          <button class="btn-danger" id="btn-backup" data-testid="btn-backup">发起双卷备份</button>
           <span id="backup-hint" class="hint" style="margin:0"></span>
         </div>
       </section>
@@ -255,10 +257,22 @@ const ART_STATE_CN = {
   failed: ["落盘失败", "b-red"],
 };
 const ROUND_CN = {
-  draining: ["排空在途写入中", "b-blue pulse"],
-  snapshotting: ["停写抓取中", "b-amber pulse"],
-  success: ["成功 · 整组可下载", "b-green"],
-  failed: ["失败 · 本轮不供下载", "b-red"],
+  draining: ["抓取：排空在途写入中", "b-blue pulse"],
+  snapshotting: ["抓取：停写抓取中", "b-amber pulse"],
+  success: ["抓取：两卷副本已落盘 ✓", "b-green"],
+  failed: ["抓取：失败 · 本轮不供下载", "b-red"],
+};
+const PACKAGE_CN = {
+  pending: ["成包：等待抓取成功", "b-slate"],
+  digesting: ["成包：摘要清单计算中（后台，不影响接单）", "b-amber pulse"],
+  packing: ["成包：整组 ZIP 打包中", "b-blue pulse"],
+  ready: ["成包：可下载 ✓", "b-green"],
+  failed: ["成包：失败 · 本轮结案不供下载", "b-red"],
+};
+const DIGEST_CN = {
+  running: ["摘要计算中", "b-amber pulse"],
+  done: ["摘要完成", "b-green"],
+  failed: ["摘要失败", "b-red"],
 };
 
 let lastState = null;
@@ -337,7 +351,7 @@ async function startBackup() {
   $("btn-backup").disabled = true;
   try {
     await api("/api/backup/start", { method: "POST" });
-    toast("新一轮双卷备份已开始：已暂停接单");
+    toast("新一轮双卷备份已开始：抓取期间暂停接单");
     refresh();
   } catch (e) {
     toast(e.message, true);
@@ -398,6 +412,56 @@ $("scenario-b").addEventListener("click", async () => {
   } catch (e) { toast(e.message, true); }
 });
 
+$("scenario-c").addEventListener("click", async () => {
+  try {
+    toast("试跑 C：两卷摘要延迟调到 6s（抓取仍 0.2s），演示慢摘要不堵接单");
+    await Promise.all([
+      api("/api/agents/index/config", { method: "PUT", body: JSON.stringify({ delay_seconds: 0.2, fail_mode: "none", digest_delay_seconds: 6, digest_fail_mode: "none" }) }),
+      api("/api/agents/blobs/config", { method: "PUT", body: JSON.stringify({ delay_seconds: 0.2, fail_mode: "none", digest_delay_seconds: 6, digest_fail_mode: "none" }) }),
+    ]);
+    let d;
+    try { d = await api("/api/backup/start", { method: "POST" }); }
+    catch (e) {
+      if (e.status === 409) { toast("无法发起第一轮：" + e.message, true); return; }
+      throw e;
+    }
+    const rid1 = d.round.id;
+    // Wait for capture success — acceptance resumes at that moment even
+    // though the 6s digest has only just started.
+    for (let i = 0; i < 60; i++) {
+      await sleep(200);
+      const r = (await api("/api/rounds/" + rid1)).round;
+      if (r.terminal) break;
+    }
+    const s1 = await api("/api/state");
+    if (!s1.accepting) { toast("抓取未成功，试跑 C 中止", true); return; }
+    toast("第一轮抓取成功、接单已恢复；摘要还在算，现在发布制品 + 发起第二轮");
+    await api("/api/artifacts", { method: "POST", body: JSON.stringify({ name: "试跑C·慢摘要期间发布", interval_seconds: 0.2 }) });
+    const d2 = await api("/api/backup/start", { method: "POST" });
+    const rid2 = d2.round.id;
+    for (let i = 0; i < 60; i++) {
+      await sleep(200);
+      const r = (await api("/api/rounds/" + rid2)).round;
+      if (r.terminal) break;
+    }
+    // Both rounds are now digesting (open=2/2): a third start must be refused.
+    try {
+      await api("/api/backup/start", { method: "POST" });
+      toast("第三轮意外被放行？请检查未结案上限", true);
+    } catch (e) {
+      if (e.status === 409 && e.data && e.data.error_code === "too_many_open_rounds") {
+        toast("未结案已满 2/2，第三轮被按预期拒绝，且接单状态未变");
+      } else { toast("第三轮被拒：" + e.message, true); }
+    }
+    // Reset digest latency for future manual rounds; polling renders the rest.
+    await Promise.all([
+      api("/api/agents/index/config", { method: "PUT", body: JSON.stringify({ digest_delay_seconds: 0 }) }),
+      api("/api/agents/blobs/config", { method: "PUT", body: JSON.stringify({ digest_delay_seconds: 0 }) }),
+    ]);
+    loadAgents(); refresh();
+  } catch (e) { toast(e.message, true); }
+});
+
 /* ----------------------------- render ----------------------------------- */
 function renderTop(s) {
   const pill = $("accepting-pill");
@@ -410,16 +474,31 @@ function renderTop(s) {
     pill.style.color = "#fecaca";
   }
   $("inflight-pill").textContent = s.in_flight;
+  const openN = s.open_rounds ?? 0, openMax = s.max_open_rounds ?? 2;
+  const openPill = $("open-rounds-pill");
+  openPill.textContent = openN + "/" + openMax;
+  openPill.style.color = openN >= openMax ? "#fecaca" : (openN > 0 ? "#fde68a" : "#bbf7d0");
   $("active-round-pill").innerHTML = s.active_round_id
-    ? '备份轮次 <b class="mono">' + esc(s.active_round_id) + "</b>"
-    : "无活动轮次";
+    ? '抓取中 <b class="mono">' + esc(s.active_round_id) + "</b>"
+    : "无抓取中的轮次";
   $("btn-publish").disabled = !s.accepting;
-  $("btn-publish").textContent = s.accepting ? "发布样例制品" : "备份中 · 已暂停接单";
+  $("btn-publish").textContent = s.accepting ? "发布样例制品" : "抓取窗口中 · 已暂停接单";
   const active = s.rounds.find((r) => r.id === s.active_round_id);
-  $("btn-backup").disabled = !!s.active_round_id;
-  $("backup-hint").textContent = s.active_round_id
-    ? "轮次 " + s.active_round_id + " 正在进行（" + (ROUND_CN[active?.state]?.[0] || "") + "），结束后才能发起下一轮"
-    : "当前空闲，可以发起一轮双卷备份";
+  const btn = $("btn-backup");
+  if (s.active_round_id) {
+    btn.disabled = true;
+    $("backup-hint").textContent = "轮次 " + s.active_round_id + " 正在抓取（" +
+      (ROUND_CN[active?.state]?.[0] || "") + "），判定后即可发起下一轮";
+  } else if (openN >= openMax) {
+    btn.disabled = true;
+    $("backup-hint").textContent = "未结案备份已满 " + openN + "/" + openMax +
+      "（摘要/打包中），等其中一轮结案；接单不受影响";
+  } else {
+    btn.disabled = false;
+    $("backup-hint").textContent = openN > 0
+      ? "上一轮仍在后台成包（未结案 " + openN + "/" + openMax + "），现在即可发起下一轮抓取"
+      : "当前空闲，可以发起一轮双卷备份";
+  }
   if (document.activeElement !== $("write-interval") && !$("write-interval").dataset.touched) {
     $("write-interval").value = s.settings.write_interval_seconds;
   }
@@ -461,11 +540,35 @@ function volBlock(label, rep) {
     "<div class='d'>" + esc(rep.error || rep.error_code || "未知错误") + "</div></div>";
 }
 
+function digestBlock(label, d) {
+  if (!d) {
+    return "<div class='vol'><div class='t'><span>" + LABEL_CN[label] + "</span>" +
+      "<span class='badge b-slate'>摘要未开始</span></div>" +
+      "<div class='d'>等待抓取成功后开始…</div></div>";
+  }
+  const [cn, cls] = DIGEST_CN[d.state] || [d.state, "b-slate"];
+  let detail = "";
+  if (d.state === "done") {
+    detail = "文件 " + esc(d.files) + " · " + esc(d.bytes) + " B · 哈希耗时 " + fmtDur(d.digest_seconds) +
+      (d.late ? " ·（迟到完成，仅记录）" : "");
+  } else if (d.state === "failed") {
+    detail = esc(d.error || d.error_code || "未知错误") + (d.late ? "（迟到）" : "");
+  } else {
+    detail = "正在对本轮副本逐文件计算 SHA-256…";
+  }
+  const volCls = d.state === "done" ? " ok" : (d.state === "failed" ? " bad" : "");
+  return "<div class='vol" + volCls + "'><div class='t'><span>" + LABEL_CN[label] + "</span>" +
+    "<span class='badge " + cls + "'>" + esc(cn) + "</span></div>" +
+    "<div class='d'>" + detail + "</div></div>";
+}
+
 function renderRounds(s) {
   const box = $("rounds");
   if (!s.rounds.length) { box.innerHTML = '<div class="empty">还没有备份轮次</div>'; return; }
   box.innerHTML = s.rounds.map((r) => {
     const [cn, cls] = ROUND_CN[r.state] || [r.state, "b-slate"];
+    const pkg = r.package || { state: "pending", digests: {}, bundle: {} };
+    const [pkgCn, pkgCls] = PACKAGE_CN[pkg.state] || [pkg.state, "b-slate"];
     let win = "";
     if (r.state === "snapshotting" && r.window_remaining_seconds !== null) {
       const pct = Math.max(0, Math.min(100, (r.window_remaining_seconds / r.window_seconds) * 100));
@@ -479,30 +582,44 @@ function renderRounds(s) {
     if (r.download_available) {
       download = "<a class='dl' href='/api/rounds/" + encodeURIComponent(r.id) + "/download' target='_blank'>" +
         "<button class='btn-primary btn-small'>⬇ 下载整组快照 zip（两卷同轮）</button></a>";
-    } else if (r.state === "success" && r.bundle.state !== "ready") {
-      download = "<span class='badge b-blue pulse'>整组压缩包" + esc(r.bundle.state) + "…</span>";
     }
     const late = (r.late_reports || []).map((lr) =>
       "<div>· <b>" + LABEL_CN[lr.label] + "</b> 迟到" + (lr.report.ok ? "成功" : "失败") +
       "回报（端到端 " + fmtDur(lr.report.client_elapsed_seconds) +
       "）— 已归档，未改变本轮结果</div>").join("");
+    const closedBadge = r.closed
+      ? "<span class='badge b-slate'>已结案</span>"
+      : "<span class='badge b-amber pulse'>未结案</span>";
     return "<div class='round" + (s.active_round_id === r.id ? " is-active" : "") + "' data-testid='round-" + esc(r.id) + "'>" +
       "<div class='round-head'>" +
         "<span class='rid mono'>" + esc(r.id) + "</span>" +
-        "<span class='badge " + cls + "'>" + esc(cn) + "</span>" +
+        closedBadge +
         (download ? "<span class='spacer' style='flex:1'></span>" + download : "") +
+      "</div>" +
+      "<div class='row' style='margin-top:8px;gap:8px'>" +
+        "<span class='badge " + cls + "'>" + esc(cn) + "</span>" +
+        "<span class='badge " + pkgCls + "'>" + esc(pkgCn) + "</span>" +
       "</div>" +
       "<div class='metrics'>" +
         "<span class='metric'>排空耗时<b>" + fmtDur(r.drain_seconds) + "</b></span>" +
         "<span class='metric'>抓取窗口<b>" + (r.window_seconds ? r.window_seconds.toFixed(1) + "s 上限" : "—") + "</b></span>" +
-        "<span class='metric'>轮次总耗时<b>" + fmtDur(r.total_seconds) + "</b></span>" +
+        "<span class='metric'>抓取耗时<b>" + fmtDur(r.total_seconds) + "</b></span>" +
         "<span class='metric'>暂停时在途<b>" + (r.inflight_at_pause.length) + " 个</b></span>" +
       "</div>" +
       (r.inflight_at_pause.length ? "<div class='kvlist'>" +
         r.inflight_at_pause.map((x) => "<span class='kv mono'>" + esc(x) + "</span>").join("") + "</div>" : "") +
       win +
       "<div class='vol-reports'>" + volBlock("index", r.reports.index) + volBlock("blobs", r.reports.blobs) + "</div>" +
-      (r.failure_message ? "<div class='failbox'><b>判定：</b>" + esc(r.failure_message) + "</div>" : "") +
+      (r.state === "success"
+        ? "<div class='vol-reports'>" + digestBlock("index", pkg.digests?.index) + digestBlock("blobs", pkg.digests?.blobs) + "</div>"
+        : "") +
+      (r.failure_message ? "<div class='failbox'><b>抓取判定：</b>" + esc(r.failure_message) + "</div>" : "") +
+      (pkg.failure_message ? "<div class='failbox'><b>成包判定：</b>" + esc(pkg.failure_message) +
+        "（抓取本身已成功；此失败只结案本轮，不影响接单）</div>" : "") +
+      (pkg.state === "ready" && pkg.bundle && pkg.bundle.size_bytes
+        ? "<div class='kvlist'><span class='kv'>整组包 " + esc(pkg.bundle.filename) + " · " +
+          esc(pkg.bundle.size_bytes) + " B</span></div>"
+        : "") +
       (late ? "<div class='late' data-testid='late-reports'><b>迟到回报（" + r.late_report_count + "）：</b>" + late + "</div>" : "") +
     "</div>";
   }).join("");
@@ -527,18 +644,22 @@ function renderAgents() {
       return "<div class='agent'><h3>" + cn +
         " <span class='badge b-red'><span class='dot'></span>不可达</span></h3>" +
         "<div class='meta'>" + esc(info.error) + "</div>" +
-        agentControls(label, { delay_seconds: 0.3, fail_mode: "none", fail_once_armed: false }, true) +
+        agentControls(label, { delay_seconds: 0.3, fail_mode: "none", digest_delay_seconds: 0, digest_fail_mode: "none" }, true) +
         "</div>";
     }
     const c = info.config;
     return "<div class='agent'><h3>" + cn +
       " <span class='badge b-green'><span class='dot'></span>在线</span>" +
-      (c.fail_once_armed ? "<span class='badge b-amber'>已武装一次性失败</span>" : "") +
-      (c.fail_mode === "always_error" ? "<span class='badge b-red'>持续失败中</span>" : "") +
+      (c.fail_once_armed ? "<span class='badge b-amber'>已武装一次性抓取失败</span>" : "") +
+      (c.fail_mode === "always_error" ? "<span class='badge b-red'>抓取持续失败中</span>" : "") +
+      (c.digest_fail_once_armed ? "<span class='badge b-amber'>已武装一次性摘要失败</span>" : "") +
+      (c.digest_fail_mode === "always_error" ? "<span class='badge b-red'>摘要持续失败中</span>" : "") +
       "</h3>" +
       "<div class='meta'>挂载源 " + esc(c.source_dir) + "<br/>快照根 " + esc(c.snapshot_root) + "</div>" +
-      "<div class='kvlist'><span class='kv'>当前延迟 " + esc(c.delay_seconds) + "s</span>" +
-      "<span class='kv'>失败模式 " + esc(c.fail_mode) + "</span></div>" +
+      "<div class='kvlist'><span class='kv'>抓取延迟 " + esc(c.delay_seconds) + "s</span>" +
+      "<span class='kv'>摘要延迟 " + esc(c.digest_delay_seconds) + "s</span>" +
+      "<span class='kv'>抓取失败 " + esc(c.fail_mode) + "</span>" +
+      "<span class='kv'>摘要失败 " + esc(c.digest_fail_mode) + "</span></div>" +
       agentControls(label, c, false) +
       "</div>";
   }).join("");
@@ -547,26 +668,41 @@ function renderAgents() {
     if (apply) apply.addEventListener("click", () => {
       const delay = parseFloat($("agent-delay-" + label).value);
       const mode = $("agent-mode-" + label).value;
-      const patch = { fail_mode: mode };
+      const ddelay = parseFloat($("agent-ddelay-" + label).value);
+      const dmode = $("agent-dmode-" + label).value;
+      const patch = { fail_mode: mode, digest_fail_mode: dmode };
       if (!Number.isNaN(delay)) patch.delay_seconds = delay;
+      if (!Number.isNaN(ddelay)) patch.digest_delay_seconds = ddelay;
       saveAgent(label, patch);
     });
     const once = $("agent-once-" + label);
     if (once) once.addEventListener("click", () => saveAgent(label, { fail_once: true }));
+    const donce = $("agent-donce-" + label);
+    if (donce) donce.addEventListener("click", () => saveAgent(label, { digest_fail_once: true }));
   });
 }
 
 function agentControls(label, c, unreachable) {
   return "<div class='row'>" +
-    "<label class='fld'>延迟(s)<input type='number' min='0' max='30' step='0.1' id='agent-delay-" + label +
+    "<label class='fld'>抓取延迟(s)<input type='number' min='0' max='30' step='0.1' id='agent-delay-" + label +
       "' value='" + esc(c.delay_seconds) + "'></label>" +
-    "<label class='fld'>失败<select id='agent-mode-" + label + "'>" +
+    "<label class='fld'>抓取失败<select id='agent-mode-" + label + "'>" +
       "<option value='none'" + (c.fail_mode === "none" ? " selected" : "") + ">正常</option>" +
       "<option value='always_error'" + (c.fail_mode === "always_error" ? " selected" : "") + ">持续回报失败</option>" +
     "</select></label>" +
     "<button class='btn-ghost btn-small' id='agent-apply-" + label + "'>应用</button>" +
     "<button class='btn-small' style='background:#fef2f2;color:#b91c1c;border:1px solid #fecaca' id='agent-once-" + label +
       "' " + (unreachable ? "disabled" : "") + ">下一次抓取失败</button>" +
+  "</div>" +
+  "<div class='row'>" +
+    "<label class='fld'>摘要延迟(s)<input type='number' min='0' max='300' step='0.5' id='agent-ddelay-" + label +
+      "' value='" + esc(c.digest_delay_seconds ?? 0) + "'></label>" +
+    "<label class='fld'>摘要失败<select id='agent-dmode-" + label + "'>" +
+      "<option value='none'" + ((c.digest_fail_mode || "none") === "none" ? " selected" : "") + ">正常</option>" +
+      "<option value='always_error'" + (c.digest_fail_mode === "always_error" ? " selected" : "") + ">持续回报失败</option>" +
+    "</select></label>" +
+    "<button class='btn-small' style='background:#fef2f2;color:#b91c1c;border:1px solid #fecaca' id='agent-donce-" + label +
+      "' " + (unreachable ? "disabled" : "") + ">下一次摘要失败</button>" +
   "</div>";
 }
 

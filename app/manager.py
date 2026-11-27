@@ -5,8 +5,30 @@ Concurrency model
 Everything mutating in this manager runs on the single asyncio event loop of
 the web process.  ``start_backup`` / ``accept_artifact`` are synchronous
 critical sections from the loop's point of view, which makes the
-"pause acceptance first", "one round at a time" and "settle exactly once"
+"pause acceptance first", "one capture at a time" and "settle exactly once"
 invariants straightforward.
+
+Two-phase round
+---------------
+A round has a capture phase and a post-capture (finalize) phase:
+
+* Capture (draining -> snapshotting) is the ONLY phase that pauses
+  acceptance.  It ends the moment both volume copies have landed and
+  reported inside the bounded stop-write window — or on failure/timeout.
+  Acceptance resumes at that instant.
+* Finalize (digest -> pack) runs in the background AFTER acceptance
+  resumed: both snapshot ends hash their own copy of THIS round (SHA-256
+  manifest), then the whole-group zip is packed.  The digest cost is
+  therefore fully outside the stop-write window.  Digest/pack failures
+  only close this round (no download); they never touch acceptance.
+
+Open-round budget
+-----------------
+A round is "open" from start until it is closed (capture failed, or
+finalize finished/failed).  At most ``settings.max_open_rounds`` rounds may
+be open at once; when the budget is full, new backups are rejected WITHOUT
+changing the acceptance flag.  While a round is finalizing, the next round
+may already start its own capture.
 
 Round isolation
 ---------------
@@ -15,7 +37,8 @@ that round.  When the stop-write window settles a round (success / failure /
 timeout), late tasks are *not* awaited by the state machine; instead a
 detached watcher archives their response as a "late report" on the OLD round.
 Late reports never mutate a settled round and never touch the acceptance
-flag, so they cannot interfere with the next round.
+flag, so they cannot interfere with the next round.  The same pattern is
+used for digest calls that outlive their round's packaging verdict.
 """
 from __future__ import annotations
 
@@ -49,6 +72,15 @@ class RoundAlreadyActive(Exception):
     def __init__(self, active_round_id: str):
         self.active_round_id = active_round_id
         super().__init__(f"another backup round is running: {active_round_id}")
+
+
+class TooManyOpenRounds(Exception):
+    def __init__(self, open_round_ids: list[str], max_open_rounds: int):
+        self.open_round_ids = open_round_ids
+        self.max_open_rounds = max_open_rounds
+        super().__init__(
+            f"{len(open_round_ids)} backup rounds still open (max {max_open_rounds})"
+        )
 
 
 class AcceptancePaused(Exception):
@@ -126,12 +158,27 @@ class Round:
     late_reports: list[dict[str, Any]] = field(default_factory=list)
     failure_code: str | None = None
     failure_message: str | None = None
-    bundle: dict[str, Any] = field(
-        default_factory=lambda: {"state": "pending", "filename": None, "size_bytes": None, "error": None}
+    # Post-capture finalize phase (digest manifests + whole-group zip).
+    # Runs AFTER acceptance resumed; its failure closes the round but never
+    # pauses acceptance again.
+    package: dict[str, Any] = field(
+        default_factory=lambda: {
+            "state": "pending",  # pending|digesting|packing|ready|failed
+            "started_at_unix": None,
+            "finished_at_unix": None,
+            "digests": {},  # label -> {"state": running|done|failed, ...}
+            "bundle": {"state": "pending", "filename": None, "size_bytes": None, "error": None},
+            "failure_code": None,
+            "failure_message": None,
+        }
     )
+    # Closed rounds no longer count against the open-round budget.
+    closed: bool = False
+    closed_at_unix: float | None = None
 
     @property
     def terminal(self) -> bool:
+        """Capture phase settled (success or failed)."""
         return self.state in TERMINAL_ROUND_STATES
 
     def to_dict(self, *, now: float | None = None) -> dict[str, Any]:
@@ -147,11 +194,18 @@ class Round:
         total_seconds = None
         if self.finished_at_unix is not None:
             total_seconds = self.finished_at_unix - self.started_at_unix
+        package = {
+            **self.package,
+            "digests": {label: dict(d) for label, d in self.package["digests"].items()},
+            "bundle": dict(self.package["bundle"]),
+        }
         return {
             "id": self.id,
             "seq": self.seq,
             "state": self.state,
             "terminal": self.terminal,
+            "closed": self.closed,
+            "closed_at_unix": self.closed_at_unix,
             "created_at_unix": self.created_at_unix,
             "started_at_unix": self.started_at_unix,
             "finished_at_unix": self.finished_at_unix,
@@ -170,9 +224,9 @@ class Round:
             "late_report_count": len(self.late_reports),
             "failure_code": self.failure_code,
             "failure_message": self.failure_message,
-            "bundle": self.bundle,
+            "package": package,
             "download_available": (
-                self.state == "success" and self.bundle.get("state") == "ready"
+                self.state == "success" and self.package.get("state") == "ready"
             ),
         }
 
@@ -239,6 +293,53 @@ class AgentClient:
             "copy_seconds": data.get("copy_seconds"),
             "elapsed_seconds": data.get("elapsed_seconds", elapsed),
             "snapshot_path": data.get("snapshot_path"),
+            "client_elapsed_seconds": elapsed,
+        }
+
+    async def digest(self, round_id: str, timeout: float) -> dict[str, Any]:
+        """Ask the snapshot end for the post-capture sha256 manifest.
+
+        Same never-raises contract as ``snapshot``: failures come back as
+        ok=False reports so the finalize phase can settle exactly once.
+        """
+        t0 = time.monotonic()
+        try:
+            resp = await self._client.post(
+                "/digest", json={"round_id": round_id}, timeout=timeout
+            )
+        except httpx.HTTPError as exc:
+            return {
+                "ok": False,
+                "round_id": round_id,
+                "error_code": "transport_error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "client_elapsed_seconds": time.monotonic() - t0,
+            }
+        elapsed = time.monotonic() - t0
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.status_code >= 400 or data.get("status") not in (None, "succeeded"):
+            return {
+                "ok": False,
+                "round_id": round_id,
+                "status_code": resp.status_code,
+                "error_code": data.get("error_code", "agent_reported_digest_failure"),
+                "error": data.get("error") or f"HTTP {resp.status_code}",
+                "client_elapsed_seconds": elapsed,
+            }
+        return {
+            "ok": True,
+            "round_id": round_id,
+            "status_code": resp.status_code,
+            "volume": data.get("volume", self.label),
+            "files": data.get("files"),
+            "bytes": data.get("bytes"),
+            "digest_seconds": data.get("digest_seconds"),
+            "digest_delay_seconds": data.get("digest_delay_seconds"),
+            "snapshot_path": data.get("snapshot_path"),
+            "file_manifest": data.get("file_manifest"),
             "client_elapsed_seconds": elapsed,
         }
 
@@ -447,13 +548,29 @@ class Manager:
             "max_window_seconds": 3.0,
             "drain_timeout_seconds": self.settings.drain_timeout_seconds,
             "agent_http_timeout_seconds": self.settings.agent_http_timeout_seconds,
+            "max_open_rounds": self.settings.max_open_rounds,
+            "digest_timeout_seconds": self.settings.digest_timeout_seconds,
         }
 
     # ----------------------------- rounds ---------------------------------- #
+    def open_rounds(self) -> list[Round]:
+        """Rounds that still count against the open-round budget."""
+        return [r for r in self.rounds.values() if not r.closed]
+
     def start_backup(self) -> Round:
-        """Pause acceptance and start a round.  One round at a time."""
+        """Pause acceptance and start a round.
+
+        One capture at a time, and at most ``max_open_rounds`` not-yet-closed
+        rounds.  Both rejections happen BEFORE pausing, so a refused start
+        never changes the acceptance state.
+        """
         if self.active_round_id is not None:
             raise RoundAlreadyActive(self.active_round_id)
+        open_rounds = self.open_rounds()
+        if len(open_rounds) >= self.settings.max_open_rounds:
+            raise TooManyOpenRounds(
+                sorted(r.id for r in open_rounds), self.settings.max_open_rounds
+            )
         self._round_seq += 1
         round_id = f"rnd_{self._round_seq:04d}_{uuid.uuid4().hex[:6]}"
         rnd = Round(id=round_id, seq=self._round_seq)
@@ -654,19 +771,33 @@ class Manager:
             self.active_round_id = None
             self.accepting = True
 
+    def _close_round(self, rnd: Round) -> None:
+        """Take the round off the open-round budget.  Idempotent."""
+        if rnd.closed:
+            return
+        rnd.closed = True
+        rnd.closed_at_unix = time.time()
+        self.add_event(
+            "info",
+            f"轮次 {rnd.id} 已结案（未结案占用释放，"
+            f"当前 {len(self.open_rounds())}/{self.settings.max_open_rounds}）",
+            round_id=rnd.id,
+        )
+
     def _settle_success(self, rnd: Round) -> None:
+        """Capture succeeded: resume acceptance NOW, finalize in background."""
         if rnd.terminal:
             return
         rnd.state = "success"
         rnd.finished_at_unix = time.time()
         self.add_event(
             "success",
-            f"轮次 {rnd.id}：两卷均在 {rnd.window_seconds:.1f}s 停写窗口内回报成功，"
-            f"整组快照可下载；立即恢复接单",
+            f"轮次 {rnd.id}：两卷副本均在 {rnd.window_seconds:.1f}s 停写窗口内落盘并回报，"
+            f"立即恢复接单；摘要清单与整组打包转入后台（只读本轮副本）",
             round_id=rnd.id,
         )
         self._resume_acceptance_if_owner(rnd)
-        self._spawn(self._build_bundle(rnd))
+        self._spawn(self._finalize_round(rnd))
 
     def _settle_failed(self, rnd: Round, code: str, message: str) -> None:
         if rnd.terminal:
@@ -681,33 +812,200 @@ class Manager:
             round_id=rnd.id,
         )
         self._resume_acceptance_if_owner(rnd)
+        # A capture-failed round has no finalize phase: close it at once.
+        self._close_round(rnd)
+
+    # ----------------------- finalize: digest + pack ------------------------ #
+    async def _finalize_round(self, rnd: Round) -> None:
+        """Post-capture phase.  Acceptance has already resumed; nothing here
+        may pause it again.  Any failure only closes THIS round."""
+        try:
+            await self._finalize_round_inner(rnd)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # defensive: never leave a round open
+            logger.exception("finalize crashed: %s", rnd.id)
+            self._settle_package_failed(
+                rnd, "internal_error", f"{type(exc).__name__}: {exc}"
+            )
+
+    async def _finalize_round_inner(self, rnd: Round) -> None:
+        pkg = rnd.package
+        pkg["state"] = "digesting"
+        pkg["started_at_unix"] = time.time()
+        for label in VOLUME_LABELS:
+            pkg["digests"][label] = {
+                "state": "running",
+                "started_at_unix": time.time(),
+            }
+        self.add_event(
+            "info",
+            f"轮次 {rnd.id}：后台计算两卷摘要清单（SHA-256，只读本轮快照副本，"
+            f"不影响接单，超时上限 {self.settings.digest_timeout_seconds:.0f}s）",
+            round_id=rnd.id,
+        )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.settings.digest_timeout_seconds
+        timeout = self.settings.digest_timeout_seconds
+        tasks: dict[str, asyncio.Task] = {
+            label: self._spawn(self.agents[label].digest(rnd.id, timeout))
+            for label in VOLUME_LABELS
+        }
+        label_of = {task: label for label, task in tasks.items()}
+        pending: set[asyncio.Task] = set(tasks.values())
+
+        failure: tuple[str, str] | None = None
+        while pending and failure is None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                label = label_of[task]
+                report = task.result()  # AgentClient.digest never raises
+                report["received_at_unix"] = time.time()
+                if report.get("ok"):
+                    pkg["digests"][label] = {
+                        "state": "done",
+                        "files": report.get("files"),
+                        "bytes": report.get("bytes"),
+                        "digest_seconds": report.get("digest_seconds"),
+                        "client_elapsed_seconds": report.get("client_elapsed_seconds"),
+                        "finished_at_unix": time.time(),
+                    }
+                    self.add_event(
+                        "success",
+                        f"轮次 {rnd.id}：{label} 卷摘要清单完成"
+                        f"（{report.get('files')} 个文件 / {report.get('bytes')} 字节）",
+                        round_id=rnd.id,
+                        volume=label,
+                    )
+                else:
+                    pkg["digests"][label] = {
+                        "state": "failed",
+                        "error": report.get("error"),
+                        "error_code": report.get("error_code"),
+                        "finished_at_unix": time.time(),
+                    }
+                    failure = (
+                        "digest_failed",
+                        f"{label} 卷摘要清单计算失败：{report.get('error')}",
+                    )
+                    self.add_event(
+                        "error",
+                        f"轮次 {rnd.id}：{label} 卷摘要失败：{report.get('error')}",
+                        round_id=rnd.id,
+                        volume=label,
+                    )
+
+        if failure is None and pending:
+            missing = sorted(label_of[t] for t in pending)
+            failure = (
+                "digest_timeout",
+                f"摘要清单超过 {self.settings.digest_timeout_seconds:.0f}s 仍未齐"
+                f"（未完成：{missing}）",
+            )
+
+        if failure is not None:
+            # Let the remaining digest calls finish in the background; their
+            # results are recorded on the round but cannot reopen the verdict.
+            for task in pending:
+                self._spawn(self._collect_late_digest(rnd, label_of[task], task))
+            self._settle_package_failed(rnd, *failure)
+            return
+
+        # Both digest manifests are on disk inside the round's snapshot dirs.
+        pkg["state"] = "packing"
+        self.add_event(
+            "info",
+            f"轮次 {rnd.id}：两卷摘要清单齐全，开始打整组 ZIP（原格式）",
+            round_id=rnd.id,
+        )
+        try:
+            path = await asyncio.to_thread(self._make_bundle_zip, rnd)
+        except Exception as exc:
+            logger.exception("bundle build failed: %s", rnd.id)
+            self._settle_package_failed(
+                rnd, "bundle_failed", f"整组 ZIP 打包失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        pkg["bundle"].update(
+            state="ready",
+            filename=path.name,
+            size_bytes=path.stat().st_size,
+            error=None,
+        )
+        pkg["state"] = "ready"
+        pkg["finished_at_unix"] = time.time()
+        self.add_event(
+            "success",
+            f"轮次 {rnd.id}：整组下载包已打好（{path.name}，"
+            f"{pkg['bundle']['size_bytes']} 字节），本轮结案并开放下载",
+            round_id=rnd.id,
+        )
+        self._close_round(rnd)
+
+    async def _collect_late_digest(
+        self, rnd: Round, label: str, task: asyncio.Task
+    ) -> None:
+        try:
+            report = await task
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # defensive
+            report = {
+                "ok": False,
+                "error_code": "transport_error",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        entry = rnd.package["digests"].get(label)
+        if entry is None or entry.get("state") == "running":
+            rnd.package["digests"][label] = {
+                "state": "done" if report.get("ok") else "failed",
+                "late": True,
+                "files": report.get("files"),
+                "bytes": report.get("bytes"),
+                "error": report.get("error"),
+                "finished_at_unix": time.time(),
+            }
+        verdict = "完成" if report.get("ok") else "失败"
+        self.add_event(
+            "warning",
+            f"轮次 {rnd.id}：{label} 卷摘要迟到{verdict}，仅记录，"
+            f"本轮成包判定「{rnd.package['state']}」不再改变",
+            round_id=rnd.id,
+            volume=label,
+            late=True,
+        )
+
+    def _settle_package_failed(self, rnd: Round, code: str, message: str) -> None:
+        pkg = rnd.package
+        if pkg["state"] in ("ready", "failed"):
+            return
+        pkg["state"] = "failed"
+        pkg["failure_code"] = code
+        pkg["failure_message"] = message
+        pkg["finished_at_unix"] = time.time()
+        if pkg["bundle"].get("state") in ("pending", "building"):
+            pkg["bundle"].update(state="error", error=message)
+        self.add_event(
+            "error",
+            f"轮次 {rnd.id}：抓取已成功，但成包失败（{code}）：{message}；"
+            f"本轮结案、不提供下载（接单此前已恢复，不受影响）",
+            round_id=rnd.id,
+        )
+        self._close_round(rnd)
 
     # ----------------------------- bundle ----------------------------------- #
     def bundle_path(self, rnd: Round) -> Path:
         return self.settings.bundle_dir / f"{rnd.id}.zip"
 
-    async def _build_bundle(self, rnd: Round) -> None:
-        rnd.bundle["state"] = "building"
-        try:
-            path = await asyncio.to_thread(self._make_bundle_zip, rnd)
-            rnd.bundle.update(
-                state="ready",
-                filename=path.name,
-                size_bytes=path.stat().st_size,
-                error=None,
-            )
-            self.add_event(
-                "success",
-                f"轮次 {rnd.id}：整组下载包已打好（{path.name}，{rnd.bundle['size_bytes']} 字节）",
-                round_id=rnd.id,
-            )
-        except Exception as exc:
-            logger.exception("bundle build failed: %s", rnd.id)
-            rnd.bundle.update(state="error", error=f"{type(exc).__name__}: {exc}")
-            self.add_event("error", f"轮次 {rnd.id}：打包整组下载失败：{exc}", round_id=rnd.id)
-
     def _make_bundle_zip(self, rnd: Round) -> Path:
         round_root = self.settings.snapshot_dir / rnd.id
+        digests = rnd.package.get("digests", {})
         manifest = {
             "kind": "artifact-vault-dual-volume-snapshot-set",
             "round_id": rnd.id,
@@ -718,6 +1016,16 @@ class Manager:
             "window_seconds": rnd.window_seconds,
             "inflight_at_pause": rnd.inflight_at_pause,
             "agent_reports": rnd.reports,
+            "digests": {
+                label: {
+                    "state": digests.get(label, {}).get("state"),
+                    "files": digests.get(label, {}).get("files"),
+                    "bytes": digests.get(label, {}).get("bytes"),
+                    "digest_seconds": digests.get(label, {}).get("digest_seconds"),
+                    "manifest_in_zip": f"{label}/_digest_manifest.json",
+                }
+                for label in VOLUME_LABELS
+            },
             "volumes": {
                 "index": {"mount_in_zip": "index/", "snapshot_dir": str(round_root / "index")},
                 "blobs": {"mount_in_zip": "blobs/", "snapshot_dir": str(round_root / "blobs")},
@@ -737,6 +1045,11 @@ class Manager:
                 src = round_root / label
                 if not src.is_dir():
                     raise FileNotFoundError(f"missing snapshot directory for {label}: {src}")
+                digest_file = src / "_digest_manifest.json"
+                if not digest_file.is_file():
+                    raise FileNotFoundError(
+                        f"digest manifest missing for {label}: {digest_file}"
+                    )
                 for path in sorted(src.rglob("*")):
                     if path.is_file():
                         zf.write(path, arcname=str(Path(label) / path.relative_to(src)))
@@ -765,10 +1078,14 @@ class Manager:
     # --------------------------- serialization ------------------------------ #
     def public_state(self) -> dict[str, Any]:
         now = time.time()
+        open_rounds = self.open_rounds()
         return {
             "server_unix": now,
             "accepting": self.accepting,
             "active_round_id": self.active_round_id,
+            "open_rounds": len(open_rounds),
+            "open_round_ids": sorted(r.id for r in open_rounds),
+            "max_open_rounds": self.settings.max_open_rounds,
             "in_flight": len(self.pending),
             "pending_ids": sorted(self.pending),
             "settings": self.settings_dict(),

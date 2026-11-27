@@ -6,6 +6,9 @@ Covers:
   B. capture timeout (>3s agent latency) -> no download, resume -> late report
      from round 1 cannot change its verdict or interfere with round 2
   C. injected one-shot agent failure -> immediate failure + resume
+  D. slow digest (post-capture) -> acceptance resumes right after capture;
+     publish + next backup during digest; two-open-round budget enforced
+  E. digest failure -> only this round closes, page reason, no download
 
 Stdlib only.  Usage: scripts/trial.py [web_base_url]
 """
@@ -77,8 +80,10 @@ check.failed = 0
 
 def scenario_a():
     print("\n=== 试跑 A：在途发布 → 等写齐两卷 → 双卷成功 → 整组下载 ===")
-    call("PUT", "/api/agents/index/config", {"delay_seconds": 0.2, "fail_mode": "none"})
-    call("PUT", "/api/agents/blobs/config", {"delay_seconds": 0.2, "fail_mode": "none"})
+    call("PUT", "/api/agents/index/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 0, "digest_fail_mode": "none"})
+    call("PUT", "/api/agents/blobs/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 0, "digest_fail_mode": "none"})
 
     st, d, _ = call("POST", "/api/artifacts",
                     {"name": "试跑A-在途制品", "interval_seconds": 2.0})
@@ -127,6 +132,13 @@ def scenario_a():
           any(n.startswith("index/") for n in names)
           and any(n.startswith("blobs/") for n in names),
           f"{len(names)} entries")
+    check("zip 含两卷摘要清单（抓取后后台计算）",
+          "index/_digest_manifest.json" in names
+          and "blobs/_digest_manifest.json" in names)
+    bd = json.loads(zf.read("blobs/_digest_manifest.json"))
+    check("摘要清单轮次号一致且逐文件带 sha256",
+          bd["round_id"] == rid
+          and all(len(f["sha256"]) == 64 for f in bd["file_manifest"]))
     print(f"  ℹ zip entries: {names[:6]}{' ...' if len(names) > 6 else ''}")
 
 
@@ -215,12 +227,120 @@ def scenario_c():
           and any(x["label"] == "index" and x["report"]["ok"] for x in late["late_reports"]))
 
 
+def wait_package(rid: str, state: str, timeout: float = 20.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        st, d, _ = call("GET", f"/api/rounds/{rid}")
+        r = d["round"]
+        if r["package"]["state"] == state:
+            return r
+        time.sleep(0.1)
+    raise AssertionError(f"round {rid} package did not reach {state} in {timeout}s")
+
+
+def scenario_d():
+    print("\n=== 试跑 D：慢摘要不堵接单 —— 摘要期间发布 + 再发备份 + 未结案上限 ===")
+    call("PUT", "/api/agents/index/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 4.0, "digest_fail_mode": "none"})
+    call("PUT", "/api/agents/blobs/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 4.0, "digest_fail_mode": "none"})
+
+    t0 = time.monotonic()
+    st, d, _ = call("POST", "/api/backup/start")
+    rid1 = d["round"]["id"]
+    r1 = wait_round(rid1, timeout=8)
+    capture_elapsed = time.monotonic() - t0
+    check("抓取成功且不等 4s 摘要就判定 (<1.5s)",
+          r1["state"] == "success" and capture_elapsed < 1.5,
+          f"{r1['state']} after {capture_elapsed:.2f}s")
+
+    st, s, _ = call("GET", "/api/state")
+    check("摘要进行中接单已恢复", s["accepting"] is True and s["active_round_id"] is None)
+    r1_now = next(r for r in s["rounds"] if r["id"] == rid1)
+    check("第一轮成包状态=摘要计算中，暂不可下载",
+          r1_now["package"]["state"] == "digesting"
+          and r1_now["download_available"] is False,
+          r1_now["package"]["state"])
+    check("未结案计数 1/2", s["open_rounds"] == 1 and s["max_open_rounds"] == 2,
+          f"{s['open_rounds']}/{s['max_open_rounds']}")
+
+    st, d, _ = call("POST", "/api/artifacts", {"name": "试跑D-摘要期间发布", "interval_seconds": 0.1})
+    check("慢摘要期间可发布制品 (201)", st == 201, d["artifact"]["id"] if st == 201 else str(st))
+
+    st, d, _ = call("POST", "/api/backup/start")
+    check("慢摘要期间可发起第二轮 (201)", st == 201)
+    rid2 = d["round"]["id"]
+    r2 = wait_round(rid2)
+    check("第二轮抓取也成功", r2["state"] == "success", r2["state"])
+
+    st, s, _ = call("GET", "/api/state")
+    check("两轮都在摘要 → 未结案 2/2", s["open_rounds"] == 2, f"{s['open_rounds']}")
+    st, d, _ = call("POST", "/api/backup/start")
+    check("未结案满额 → 第三轮被拒 (409 too_many_open_rounds)",
+          st == 409 and d["error_code"] == "too_many_open_rounds", f"status={st}")
+    st, s, _ = call("GET", "/api/state")
+    check("满额拒绝不改变接单状态", s["accepting"] is True and s["active_round_id"] is None)
+
+    # Reset digest latency, then both rounds must finish packaging.
+    call("PUT", "/api/agents/index/config", {"digest_delay_seconds": 0})
+    call("PUT", "/api/agents/blobs/config", {"digest_delay_seconds": 0})
+    check("第一轮摘要+打包完成后开放下载", wait_download(rid1, timeout=12))
+    check("第二轮摘要+打包完成后开放下载", wait_download(rid2, timeout=12))
+    st, _, raw = call("GET", f"/api/rounds/{rid1}/download")
+    check("第一轮 zip 可下载且含摘要清单", st == 200 and raw[:2] == b"PK"
+          and "blobs/_digest_manifest.json" in zipfile.ZipFile(io.BytesIO(raw)).namelist())
+
+    end = time.monotonic() + 8
+    open_left = None
+    while time.monotonic() < end:
+        _, s, _ = call("GET", "/api/state")
+        open_left = s["open_rounds"]
+        if open_left == 0:
+            break
+        time.sleep(0.2)
+    check("两轮均已结案 (open=0)", open_left == 0, f"open={open_left}")
+
+
+def scenario_e():
+    print("\n=== 试跑 E：摘要失败只结案本轮 —— 页面有原因、不供下载、接单不受影响 ===")
+    call("PUT", "/api/agents/index/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 0, "digest_fail_once": True})
+    call("PUT", "/api/agents/blobs/config",
+         {"delay_seconds": 0.2, "fail_mode": "none", "digest_delay_seconds": 0, "digest_fail_mode": "none"})
+
+    st, d, _ = call("POST", "/api/backup/start")
+    rid = d["round"]["id"]
+    r = wait_round(rid)
+    check("抓取本身成功", r["state"] == "success", r["state"])
+    r = wait_package(rid, "failed")
+    check("成包判定 digest_failed 且给出原因",
+          r["package"]["failure_code"] == "digest_failed"
+          and bool(r["package"]["failure_message"]),
+          r["package"].get("failure_message") or "")
+    check("该轮已结案", r["closed"] is True)
+
+    st, d, _ = call("GET", f"/api/rounds/{rid}/download")
+    check("摘要失败轮不提供下载 (409 package_failed)",
+          st == 409 and d["error_code"] == "package_failed", f"status={st}")
+    st, s, _ = call("GET", "/api/state")
+    check("接单未受影响", s["accepting"] is True)
+
+    st, d, _ = call("POST", "/api/backup/start")
+    check("可立即发起下一轮 (201)", st == 201)
+    rid2 = d["round"]["id"]
+    r2 = wait_round(rid2)
+    check("下一轮抓取成功并可下载",
+          r2["state"] == "success" and wait_download(rid2, timeout=8))
+
+
 if __name__ == "__main__":
     print(f"针对 {BASE} 执行实况试跑")
     try:
         scenario_a()
         scenario_b()
         scenario_c()
+        scenario_d()
+        scenario_e()
     except Exception as exc:
         print(f"{FAIL} 试跑脚本异常: {type(exc).__name__}: {exc}")
         raise

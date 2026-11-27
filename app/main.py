@@ -16,6 +16,7 @@ from .manager import (
     AgentConfigError,
     Manager,
     RoundAlreadyActive,
+    TooManyOpenRounds,
 )
 
 logger = logging.getLogger("artifact-lab.web")
@@ -37,6 +38,9 @@ class AgentConfigRequest(BaseModel):
     delay_seconds: float | None = Field(default=None, ge=0.0, le=30.0)
     fail_mode: str | None = Field(default=None, pattern="^(none|always_error)$")
     fail_once: bool | None = None
+    digest_delay_seconds: float | None = Field(default=None, ge=0.0, le=300.0)
+    digest_fail_mode: str | None = Field(default=None, pattern="^(none|always_error)$")
+    digest_fail_once: bool | None = None
 
 
 def create_app(
@@ -82,7 +86,7 @@ def create_app(
                 content={
                     "ok": False,
                     "error_code": "acceptance_paused",
-                    "error": "备份轮次进行中，已暂停接单，请等本轮结束",
+                    "error": "备份抓取进行中，已暂停接单；抓取判定后即恢复（通常几秒内）",
                     "active_round_id": exc.active_round_id,
                 },
             )
@@ -98,8 +102,23 @@ def create_app(
                 content={
                     "ok": False,
                     "error_code": "round_already_active",
-                    "error": "一次只能跑一轮双卷备份",
+                    "error": "一轮抓取尚未结束，等它判定后再发起",
                     "active_round_id": exc.active_round_id,
+                },
+            )
+        except TooManyOpenRounds as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "error_code": "too_many_open_rounds",
+                    "error": (
+                        f"已有 {len(exc.open_round_ids)} 轮备份未结案"
+                        f"（上限 {exc.max_open_rounds}），等其中一轮结案后再发起；"
+                        f"接单状态不受影响"
+                    ),
+                    "open_round_ids": exc.open_round_ids,
+                    "max_open_rounds": exc.max_open_rounds,
                 },
             )
         return {"ok": True, "round": rnd.to_dict()}
@@ -122,20 +141,34 @@ def create_app(
                 content={
                     "ok": False,
                     "error_code": "bundle_not_available",
-                    "error": f"本轮状态为 {rnd.state}，不提供整组下载",
+                    "error": f"本轮抓取状态为 {rnd.state}，不提供整组下载",
                     "failure_code": rnd.failure_code,
                     "failure_message": rnd.failure_message,
                 },
             )
+        package = rnd.package
+        if package.get("state") == "failed":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "error_code": "package_failed",
+                    "error": (
+                        f"本轮抓取成功，但成包失败：{package.get('failure_message')}"
+                        "；本轮不提供下载"
+                    ),
+                    "package": package,
+                },
+            )
         path = manager.bundle_path(rnd)
-        if rnd.bundle.get("state") != "ready" or not path.is_file():
+        if package.get("state") != "ready" or not path.is_file():
             return JSONResponse(
                 status_code=409,
                 content={
                     "ok": False,
                     "error_code": "bundle_not_ready",
-                    "error": "两卷快照虽已成功，整组压缩包尚未就绪，请稍候重试",
-                    "bundle": rnd.bundle,
+                    "error": "两卷副本已落盘，摘要清单/整组压缩包尚未就绪，请稍候重试",
+                    "package": package,
                 },
             )
         return FileResponse(

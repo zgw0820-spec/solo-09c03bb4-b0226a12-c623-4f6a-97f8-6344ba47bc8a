@@ -31,6 +31,10 @@ class Harness:
         drain_timeout: float = 10.0,
         index_delay: float = 0.05,
         blob_delay: float = 0.05,
+        index_digest_delay: float = 0.0,
+        blob_digest_delay: float = 0.0,
+        max_open_rounds: int = 2,
+        digest_timeout: float = 30.0,
     ):
         self._tmp = tempfile.TemporaryDirectory(prefix="vault-test-")
         root = Path(self._tmp.name)
@@ -53,18 +57,22 @@ class Harness:
             drain_timeout_seconds=drain_timeout,
             snapshot_window_seconds=window,
             agent_http_timeout_seconds=10.0,
+            max_open_rounds=max_open_rounds,
+            digest_timeout_seconds=digest_timeout,
         )
         self.rt_index = AgentRuntime(
             label="index",
             source_dir=self.index_dir,
             snapshot_root=self.snapshot_dir,
             delay_seconds=index_delay,
+            digest_delay_seconds=index_digest_delay,
         )
         self.rt_blob = AgentRuntime(
             label="blobs",
             source_dir=self.blob_dir,
             snapshot_root=self.snapshot_dir,
             delay_seconds=blob_delay,
+            digest_delay_seconds=blob_digest_delay,
         )
         self.agent_apps = {
             "index": create_agent_app(self.rt_index),
@@ -215,6 +223,9 @@ async def test_backup_waits_for_inflight_and_offers_group_download(h: Harness):
 
     # Whole-group zip becomes downloadable and ties both volumes to the round.
     s = await wait_for(h, lambda st: get_round(st, rid)["download_available"])
+    rnd = get_round(s, rid)
+    assert rnd["package"]["state"] == "ready"
+    assert rnd["closed"] is True
     rdl = await h.client.get(f"/api/rounds/{rid}/download")
     assert rdl.status_code == 200
     zf = zipfile.ZipFile(io.BytesIO(rdl.content))
@@ -225,6 +236,20 @@ async def test_backup_waits_for_inflight_and_offers_group_download(h: Harness):
     manifest = json.loads(zf.read("manifest.json"))
     assert manifest["round_id"] == rid
     assert aid in manifest["inflight_at_pause"]
+
+    # The digest manifests (computed AFTER acceptance resumed) are in the zip
+    # and their sha256 matches the artifact that was published.
+    art = next(a for a in s["artifacts"] if a["id"] == aid)
+    blob_digest = json.loads(zf.read("blobs/_digest_manifest.json"))
+    index_digest = json.loads(zf.read("index/_digest_manifest.json"))
+    assert blob_digest["round_id"] == rid and index_digest["round_id"] == rid
+    blob_entry = next(f for f in blob_digest["file_manifest"] if f["path"] == f"{aid}.bin")
+    assert blob_entry["sha256"] == art["sha256"]
+    index_entry = next(f for f in index_digest["file_manifest"] if f["path"] == f"{aid}.json")
+    assert index_entry["size_bytes"] > 0
+    # Restore-compatible stamps are still there.
+    assert json.loads(zf.read("index/_snapshot_report.json"))["round_id"] == rid
+    assert json.loads(zf.read("blobs/_snapshot_report.json"))["round_id"] == rid
 
 
 @scenario(window=0.8, index_delay=1.4, blob_delay=0.05)
@@ -329,3 +354,159 @@ async def test_settings_update_and_unsafe_round_id_rejected(h: Harness):
         assert r.status_code == 422
     finally:
         await agent.aclose()
+
+
+# --------------------------------------------------------------------------- #
+# Post-capture digest/packaging phase
+# --------------------------------------------------------------------------- #
+@scenario(index_digest_delay=1.5, blob_digest_delay=1.5)
+async def test_slow_digest_moves_out_of_stop_window(h: Harness):
+    """Digest time no longer blocks acceptance or the next round."""
+    t0 = time.monotonic()
+    rid1 = (await h.client.post("/api/backup/start")).json()["round"]["id"]
+
+    # Capture settles fast (agent delay 0.05s); the 1.5s digest has barely
+    # started, yet acceptance must already be back.
+    rnd1 = await wait_terminal(h, rid1)
+    capture_elapsed = time.monotonic() - t0
+    assert rnd1["state"] == "success"
+    assert capture_elapsed < 1.0, capture_elapsed  # did NOT wait for the 1.5s digest
+
+    s = await state(h)
+    assert s["accepting"] is True and s["active_round_id"] is None
+    assert s["open_rounds"] == 1  # digesting round is still open
+    r1 = get_round(s, rid1)
+    assert r1["package"]["state"] in ("digesting", "packing")
+    assert r1["download_available"] is False
+    assert r1["closed"] is False
+
+    # Publishing works while the previous round is digesting...
+    r = await h.client.post("/api/artifacts", json={"name": "摘要期间发布"})
+    assert r.status_code == 201, r.text
+
+    # ...and so does the NEXT backup round.
+    r = await h.client.post("/api/backup/start")
+    assert r.status_code == 201, r.text
+    rid2 = r.json()["round"]["id"]
+    rnd2 = await wait_terminal(h, rid2)
+    assert rnd2["state"] == "success"
+
+    # Round 1 only becomes downloadable after its digest+pack finished.
+    s = await wait_for(h, lambda st: get_round(st, rid1)["download_available"], timeout=6)
+    r1 = get_round(s, rid1)
+    assert r1["package"]["state"] == "ready"
+    assert r1["package"]["digests"]["index"]["state"] == "done"
+    assert r1["package"]["digests"]["blobs"]["state"] == "done"
+    assert (await h.client.get(f"/api/rounds/{rid1}/download")).status_code == 200
+
+    # Both rounds close once their packaging is done.
+    s = await wait_for(
+        h,
+        lambda st: all(get_round(st, rid)["closed"] for rid in (rid1, rid2)),
+        timeout=6,
+    )
+    assert s["open_rounds"] == 0
+
+
+@scenario(index_digest_delay=2.0, blob_digest_delay=2.0)
+async def test_two_open_rounds_reject_third_without_touching_acceptance(h: Harness):
+    rid1 = (await h.client.post("/api/backup/start")).json()["round"]["id"]
+    await wait_terminal(h, rid1)  # capture ok, digest (2s) still running
+    rid2 = (await h.client.post("/api/backup/start")).json()["round"]["id"]
+    await wait_terminal(h, rid2)
+
+    s = await state(h)
+    assert s["open_rounds"] == 2 and s["max_open_rounds"] == 2
+    assert s["accepting"] is True
+
+    # Budget full: rejected, and acceptance is NOT paused by the rejection.
+    r = await h.client.post("/api/backup/start")
+    assert r.status_code == 409
+    assert r.json()["error_code"] == "too_many_open_rounds"
+    s = await state(h)
+    assert s["accepting"] is True and s["active_round_id"] is None
+    r_pub = await h.client.post("/api/artifacts", json={"name": "满额时仍可发布"})
+    assert r_pub.status_code == 201
+
+    # Once a round closes, a new one may start again.
+    h.rt_index.digest_delay_seconds = 0.0
+    h.rt_blob.digest_delay_seconds = 0.0
+    s = await wait_for(h, lambda st: st["open_rounds"] < 2, timeout=6)
+    r = await h.client.post("/api/backup/start")
+    assert r.status_code == 201, r.text
+    rid3 = r.json()["round"]["id"]
+    rnd3 = await wait_terminal(h, rid3)
+    assert rnd3["state"] == "success"
+
+
+@scenario(blob_delay=0.3)
+async def test_digest_failure_closes_only_this_round(h: Harness):
+    h.rt_index.digest_fail_once = True
+    rid = (await h.client.post("/api/backup/start")).json()["round"]["id"]
+
+    rnd = await wait_terminal(h, rid)
+    assert rnd["state"] == "success"  # capture itself succeeded
+
+    s = await wait_for(h, lambda st: get_round(st, rid)["package"]["state"] == "failed")
+    rnd = get_round(s, rid)
+    assert rnd["package"]["failure_code"] == "digest_failed"
+    assert "index" in rnd["package"]["failure_message"]
+    assert rnd["download_available"] is False
+    assert rnd["closed"] is True
+
+    # Page/API explain the reason; no download is offered.
+    r = await h.client.get(f"/api/rounds/{rid}/download")
+    assert r.status_code == 409
+    assert r.json()["error_code"] == "package_failed"
+
+    # Acceptance was never re-paused; the next round runs immediately.
+    assert s["accepting"] is True
+    r = await h.client.post("/api/backup/start")
+    assert r.status_code == 201
+    rid2 = r.json()["round"]["id"]
+    rnd2 = await wait_terminal(h, rid2)
+    assert rnd2["state"] == "success"
+    s = await wait_for(h, lambda st: get_round(st, rid2)["download_available"])
+
+    # The healthy volume's digest result still gets recorded (late) on the
+    # failed round without changing its verdict.
+    s = await wait_for(
+        h,
+        lambda st: get_round(st, rid)["package"]["digests"]
+        .get("blobs", {})
+        .get("state")
+        == "done",
+    )
+    digs = get_round(s, rid)["package"]["digests"]
+    assert digs["blobs"]["late"] is True
+    assert get_round(s, rid)["package"]["state"] == "failed"
+
+
+@scenario
+async def test_bundle_failure_closes_round_without_download(h: Harness):
+    manager = h.web.state.manager
+
+    def boom(rnd):
+        raise RuntimeError("injected pack failure")
+
+    manager._make_bundle_zip = boom  # instance-level monkeypatch
+    rid = (await h.client.post("/api/backup/start")).json()["round"]["id"]
+
+    rnd = await wait_terminal(h, rid)
+    assert rnd["state"] == "success"
+    s = await wait_for(h, lambda st: get_round(st, rid)["package"]["state"] == "failed")
+    rnd = get_round(s, rid)
+    assert rnd["package"]["failure_code"] == "bundle_failed"
+    assert "injected pack failure" in rnd["package"]["failure_message"]
+    assert rnd["closed"] is True
+    assert rnd["download_available"] is False
+    # Digests did complete — only the pack step failed.
+    assert rnd["package"]["digests"]["index"]["state"] == "done"
+
+    r = await h.client.get(f"/api/rounds/{rid}/download")
+    assert r.status_code == 409
+    assert r.json()["error_code"] == "package_failed"
+    assert s["accepting"] is True
+
+    # No zip file was left behind.
+    assert not (h.bundle_dir / f"{rid}.zip").exists()

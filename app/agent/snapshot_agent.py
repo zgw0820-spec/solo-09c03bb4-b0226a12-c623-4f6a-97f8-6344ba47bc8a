@@ -1,12 +1,21 @@
 """Local snapshot end ("快照端").
 
-One instance runs per volume (index / blobs).  It copies the *actually
-mounted* source directory into ``$SNAPSHOT_ROOT/<round_id>/<volume_label>``
-and reports a structured result.
+One instance runs per volume (index / blobs).  A backup round is served in
+two deliberately separate phases:
+
+* ``POST /snapshot`` — **capture**: copy the *actually mounted* source
+  directory into ``$SNAPSHOT_ROOT/<round_id>/<volume_label>`` and report
+  quickly.  No hashing happens here, so the web side's stop-write window
+  only pays for the real copy.
+* ``POST /digest`` — **digest**: afterwards (acceptance already resumed on
+  the web side) walk *this round's copy* file by file, compute SHA-256 and
+  write ``_digest_manifest.json`` next to the copied files.  The digest
+  never touches the live volume, only the round's own snapshot copy.
 
 Fault / latency controls are available both through environment defaults and
 at runtime via ``GET/PUT /admin/config`` so the backup page (and tests) can
-dial latency past the web side's 3s stop window or arm failures.
+dial latency past the web side's 3s stop window, arm capture failures, or
+slow down / fail the post-capture digest.
 """
 from __future__ import annotations
 
@@ -43,6 +52,10 @@ class ConfigPatch(BaseModel):
     fail_mode: Literal["none", "always_error"] | None = None
     # true arms a single failing snapshot; it flips back to false after use.
     fail_once: bool | None = None
+    # Post-capture digest controls (the digest runs outside the stop window).
+    digest_delay_seconds: float | None = Field(default=None, ge=0.0, le=300.0)
+    digest_fail_mode: Literal["none", "always_error"] | None = None
+    digest_fail_once: bool | None = None
 
 
 class AgentRuntime:
@@ -57,6 +70,9 @@ class AgentRuntime:
         delay_seconds: float = 0.3,
         fail_mode: Literal["none", "always_error"] = "none",
         fail_once: bool = False,
+        digest_delay_seconds: float = 0.0,
+        digest_fail_mode: Literal["none", "always_error"] = "none",
+        digest_fail_once: bool = False,
     ):
         self.label = label
         self.source_dir = Path(source_dir).resolve()
@@ -64,6 +80,9 @@ class AgentRuntime:
         self.delay_seconds = max(0.0, min(float(delay_seconds), 30.0))
         self.fail_mode = fail_mode
         self.fail_once = fail_once
+        self.digest_delay_seconds = max(0.0, min(float(digest_delay_seconds), 300.0))
+        self.digest_fail_mode = digest_fail_mode
+        self.digest_fail_once = digest_fail_once
 
     def config(self) -> dict:
         return {
@@ -73,6 +92,9 @@ class AgentRuntime:
             "delay_seconds": self.delay_seconds,
             "fail_mode": self.fail_mode,
             "fail_once_armed": self.fail_once,
+            "digest_delay_seconds": self.digest_delay_seconds,
+            "digest_fail_mode": self.digest_fail_mode,
+            "digest_fail_once_armed": self.digest_fail_once,
         }
 
     def validate_round_id(self, round_id: str) -> None:
@@ -88,7 +110,12 @@ class AgentRuntime:
             os.close(fd)
 
     def copy_volume(self, round_id: str) -> dict:
-        """Blocking: really copy every file from the mounted source volume."""
+        """Blocking: really copy every file from the mounted source volume.
+
+        Capture phase only — deliberately NO sha256 here.  Hashing every
+        file is the slow part and it must not sit inside the web side's
+        stop-write window; it happens later in :meth:`compute_digest`.
+        """
         if not self.source_dir.exists():
             raise FileNotFoundError(f"source dir is not mounted: {self.source_dir}")
 
@@ -99,17 +126,58 @@ class AgentRuntime:
 
         t0 = time.monotonic()
         shutil.copytree(self.source_dir, target)
+        files = 0
+        total_bytes = 0
         for path in target.rglob("*"):
             if path.is_file():
                 with open(path, "rb") as fh:
                     os.fsync(fh.fileno())
+                files += 1
+                total_bytes += path.stat().st_size
         self._fsync_dir(target)
         copy_seconds = time.monotonic() - t0
 
+        report = {
+            "status": "succeeded",
+            "phase": "capture",
+            "round_id": round_id,
+            "volume": self.label,
+            "copied_from": str(self.source_dir),
+            "snapshot_path": str(target),
+            "files": files,
+            "bytes": total_bytes,
+            "copy_seconds": copy_seconds,
+            "copied_at_unix": time.time(),
+            "digest": "pending",
+        }
+        # Stamp the snapshot itself with its round id: this is what makes the
+        # two volume copies provably belong to the same backup round.
+        (target / "_snapshot_report.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return report
+
+    def compute_digest(self, round_id: str) -> dict:
+        """Blocking: sha256 every file of THIS ROUND's snapshot copy.
+
+        Runs after capture, outside the stop-write window.  Reads only
+        ``$SNAPSHOT_ROOT/<round_id>/<label>`` — never the live volume — so a
+        slow digest cannot be polluted by publishes that resumed meanwhile.
+        """
+        target = self.snapshot_root / round_id / self.label
+        if not target.is_dir():
+            raise FileNotFoundError(
+                f"no capture found for round {round_id} volume {self.label}: {target}"
+            )
+
+        t0 = time.monotonic()
         files_meta = []
         total_bytes = 0
         for path in sorted(target.rglob("*")):
-            if not path.is_file() or path.name == "_snapshot_report.json":
+            if not path.is_file() or path.name in (
+                "_snapshot_report.json",
+                "_digest_manifest.json",
+            ):
                 continue
             h = hashlib.sha256()
             size = 0
@@ -120,25 +188,25 @@ class AgentRuntime:
             rel = path.relative_to(target).as_posix()
             total_bytes += size
             files_meta.append({"path": rel, "size_bytes": size, "sha256": h.hexdigest()})
+        digest_seconds = time.monotonic() - t0
 
-        report = {
+        manifest = {
             "status": "succeeded",
+            "phase": "digest",
             "round_id": round_id,
             "volume": self.label,
-            "copied_from": str(self.source_dir),
             "snapshot_path": str(target),
             "files": len(files_meta),
             "bytes": total_bytes,
-            "copy_seconds": copy_seconds,
-            "copied_at_unix": time.time(),
+            "digest_seconds": digest_seconds,
+            "digested_at_unix": time.time(),
             "file_manifest": files_meta,
         }
-        # Stamp the snapshot itself with its round id: this is what makes the
-        # two volume copies provably belong to the same backup round.
-        (target / "_snapshot_report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        (target / "_digest_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        return report
+        self._fsync_dir(target)
+        return manifest
 
 
 def create_agent_app(rt: AgentRuntime) -> FastAPI:
@@ -164,6 +232,12 @@ def create_agent_app(rt: AgentRuntime) -> FastAPI:
             rt.fail_mode = patch.fail_mode
         if patch.fail_once is not None:
             rt.fail_once = patch.fail_once
+        if patch.digest_delay_seconds is not None:
+            rt.digest_delay_seconds = patch.digest_delay_seconds
+        if patch.digest_fail_mode is not None:
+            rt.digest_fail_mode = patch.digest_fail_mode
+        if patch.digest_fail_once is not None:
+            rt.digest_fail_once = patch.digest_fail_once
         logger.info("[%s] config updated: %s", rt.label, rt.config())
         return rt.config()
 
@@ -221,6 +295,75 @@ def create_agent_app(rt: AgentRuntime) -> FastAPI:
         )
         return report
 
+    @app.post("/digest")
+    async def create_digest(req: SnapshotRequest):
+        """Post-capture phase: sha256 manifest over this round's copy.
+
+        Called by the web side AFTER it resumed acceptance, so latency here
+        never extends the stop-write window.
+        """
+        rt.validate_round_id(req.round_id)
+        delay = rt.digest_delay_seconds
+        logger.info("[%s] digest request round=%s delay=%.3f", rt.label, req.round_id, delay)
+
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        one_shot = rt.digest_fail_once
+        if one_shot:
+            rt.digest_fail_once = False
+        if rt.digest_fail_mode == "always_error" or one_shot:
+            body = {
+                "status": "failed",
+                "phase": "digest",
+                "round_id": req.round_id,
+                "volume": rt.label,
+                "error_code": "injected_digest_failure",
+                "error": (
+                    "injected one-shot digest failure"
+                    if one_shot and rt.digest_fail_mode != "always_error"
+                    else "injected persistent digest failure"
+                ),
+                "digest_delay_seconds": delay,
+                "at_unix": time.time(),
+            }
+            logger.warning("[%s] injected digest failure round=%s one_shot=%s", rt.label, req.round_id, one_shot)
+            return JSONResponse(status_code=503, content=body)
+
+        try:
+            report = await asyncio.to_thread(rt.compute_digest, req.round_id)
+        except FileNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "status": "failed",
+                    "phase": "digest",
+                    "round_id": req.round_id,
+                    "volume": rt.label,
+                    "error_code": "capture_missing",
+                    "error": str(exc),
+                },
+            )
+        except Exception as exc:
+            logger.exception("[%s] digest failed", rt.label)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "status": "failed",
+                    "phase": "digest",
+                    "round_id": req.round_id,
+                    "volume": rt.label,
+                    "error_code": "digest_error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+        report["digest_delay_seconds"] = delay
+        logger.info(
+            "[%s] digest ok round=%s files=%s bytes=%s",
+            rt.label, req.round_id, report["files"], report["bytes"],
+        )
+        return report
+
     return app
 
 
@@ -232,6 +375,13 @@ def _runtime_from_env() -> AgentRuntime:
         delay_seconds=float(os.getenv("AGENT_DELAY_SECONDS", "0.3")),
         fail_mode="always_error" if os.getenv("AGENT_FAIL_MODE", "none") == "always_error" else "none",
         fail_once=os.getenv("AGENT_FAIL_ONCE", "0") == "1",
+        digest_delay_seconds=float(os.getenv("AGENT_DIGEST_DELAY_SECONDS", "0")),
+        digest_fail_mode=(
+            "always_error"
+            if os.getenv("AGENT_DIGEST_FAIL_MODE", "none") == "always_error"
+            else "none"
+        ),
+        digest_fail_once=os.getenv("AGENT_DIGEST_FAIL_ONCE", "0") == "1",
     )
 
 

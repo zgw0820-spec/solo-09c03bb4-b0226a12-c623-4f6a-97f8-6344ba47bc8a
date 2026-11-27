@@ -17,6 +17,10 @@ services:
       SNAPSHOT_ROOT: /snapshots
       AGENT_DELAY_SECONDS: "0.3"
       AGENT_FAIL_MODE: none
+      # 摘要（SHA-256）在抓取成功、Web 恢复接单之后才算；默认不额外放慢，
+      # 演示“慢摘要”时在备份页或 API 上调 digest_delay_seconds 即可。
+      AGENT_DIGEST_DELAY_SECONDS: "0"
+      AGENT_DIGEST_FAIL_MODE: none
     volumes:
       - ./data/index:/source:ro
       - ./data/snapshots:/snapshots
@@ -35,6 +39,8 @@ services:
       SNAPSHOT_ROOT: /snapshots
       AGENT_DELAY_SECONDS: "0.3"
       AGENT_FAIL_MODE: none
+      AGENT_DIGEST_DELAY_SECONDS: "0"
+      AGENT_DIGEST_FAIL_MODE: none
     volumes:
       - ./data/blobs:/source:ro
       - ./data/snapshots:/snapshots
@@ -57,6 +63,10 @@ services:
       SNAPSHOT_WINDOW_SECONDS: "3.0"
       WRITE_INTERVAL_SECONDS: "1.2"
       DRAIN_TIMEOUT_SECONDS: "60"
+      # 未结案（抓取成功但摘要/打包未了结）备份轮次上限；满额拒绝新备份。
+      MAX_OPEN_ROUNDS: "2"
+      # 后台摘要阶段整体预算（秒），只在恢复接单之后使用。
+      DIGEST_TIMEOUT_SECONDS: "120"
     volumes:
       - ./data/index:/volumes/index
       - ./data/blobs:/volumes/blobs

@@ -56,6 +56,14 @@ class Settings:
     # Per HTTP call to a snapshot agent; deliberately longer than the
     # capture window so late responses can still be observed and archived.
     agent_http_timeout_seconds: float
+    # Max number of not-yet-closed backup rounds (a round is open from start
+    # until its post-capture digest+bundle finishes or fails).  New rounds
+    # are rejected when this many rounds are still open.
+    max_open_rounds: int = 2
+    # Overall budget for the post-capture digest phase (both volumes in
+    # parallel).  It runs AFTER acceptance resumed, so it may be generous;
+    # exceeding it fails only this round's packaging, never acceptance.
+    digest_timeout_seconds: float = 120.0
     history_rounds: int = 50
     history_artifacts: int = 100
     history_events: int = 200
@@ -79,6 +87,8 @@ class Settings:
             agent_http_timeout_seconds=max(
                 window + 5.0, _float("AGENT_HTTP_TIMEOUT_SECONDS", 20.0)
             ),
+            max_open_rounds=max(1, min(_int("MAX_OPEN_ROUNDS", 2), 16)),
+            digest_timeout_seconds=max(5.0, _float("DIGEST_TIMEOUT_SECONDS", 120.0)),
         )
 
     def ensure_dirs(self) -> None:
